@@ -468,7 +468,9 @@ impl IoRegisters {
         self.lcd_y = (self.lcd_y + 1) % 154;
         if self.lcd_y == self.lcd_cmp {
             self.lcd_status |= 0b100;
-            self.request_lcd_int();
+            if check_bit_const::<6>(self.lcd_status) {
+                self.request_lcd_int();
+            }
         } else {
             // Reset the LYC = LY bit
             self.lcd_status &= 0b1111_1011;
