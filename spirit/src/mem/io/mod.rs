@@ -49,6 +49,8 @@ pub struct IoRegisters {
     pub lcd_control: u8,
     /// ADDR FF41
     lcd_status: u8,
+    /// The state of the STAT interrupt line, used to model "STAT blocking".
+    stat_line: bool,
     /// ADDR FF42 & FF43
     pub(crate) bg_position: (u8, u8),
     /// ADDR FF44 (set by the PPU)
@@ -116,6 +118,7 @@ impl Default for IoRegisters {
             boot_status_disabled: false,
             cpu_mode: Default::default(),
             speed_switch: 0b0111_1110,
+            stat_line: false,
         }
     }
 }
@@ -433,19 +436,32 @@ impl IoRegisters {
         self.lcd_status &= 0b1111_1100;
         // Update the bottom two bits to be the state
         self.lcd_status |= state as u8;
-        // Check if the STAT interrupt needs to be triggered
-        match state {
-            // Trigger if we are moving into HBlank (mode 0) and the fifth bit is set
-            PpuMode::HBlank if check_bit_const::<3>(self.lcd_status) => self.request_lcd_int(),
-            // Trigger if we are moving into VBlank (mode 1) and the fifth bit is set
-            PpuMode::VBlank if check_bit_const::<4>(self.lcd_status) => self.request_lcd_int(),
-            // Trigger if we are moving into OamScan (mode 2) and the fifth bit is set
-            PpuMode::OamScan if check_bit_const::<5>(self.lcd_status) => self.request_lcd_int(),
-            _ => {}
-        }
+        self.update_stat_line();
         if matches!(state, PpuMode::VBlank) {
             self.request_vblank_int();
         }
+    }
+
+    /// Recomputes the STAT interrupt line and requests a STAT interrupt on a rising edge.
+    ///
+    /// https://gbdev.io/pandocs/Interrupt_Sources.html#int-48--stat-interrupt
+    fn update_stat_line(&mut self) {
+        let lyc_active =
+            check_bit_const::<2>(self.lcd_status) && check_bit_const::<6>(self.lcd_status);
+
+        let mode_0_selected = check_bit_const::<3>(self.lcd_status);
+        let mode_1_selected = check_bit_const::<4>(self.lcd_status);
+        let mode_2_selected = check_bit_const::<5>(self.lcd_status);
+        let ppu_mode = 0b11 & self.lcd_status;
+        let mode_active = (mode_0_selected && ppu_mode == 0)
+            || (mode_1_selected && ppu_mode == 1)
+            || (mode_2_selected && ppu_mode == 2);
+
+        let line = lyc_active || mode_active;
+        if line && !self.stat_line {
+            self.request_lcd_int();
+        }
+        self.stat_line = line;
     }
 
     pub(crate) fn disable_lcd(&mut self) {
@@ -457,6 +473,7 @@ impl IoRegisters {
             // Reset the LYC = LY bit
             self.lcd_status &= 0b1111_1011;
         }
+        self.update_stat_line();
     }
 
     pub(crate) fn enable_lcd(&mut self) {
@@ -468,13 +485,11 @@ impl IoRegisters {
         self.lcd_y = (self.lcd_y + 1) % 154;
         if self.lcd_y == self.lcd_cmp {
             self.lcd_status |= 0b100;
-            if check_bit_const::<6>(self.lcd_status) {
-                self.request_lcd_int();
-            }
         } else {
             // Reset the LYC = LY bit
             self.lcd_status &= 0b1111_1011;
         }
+        self.update_stat_line();
     }
 
     pub fn request_vblank_int(&mut self) {
@@ -488,6 +503,7 @@ impl IoRegisters {
         } else {
             self.lcd_status &= 0b1111_1011;
         }
+        self.update_stat_line();
     }
 
     pub fn request_lcd_int(&mut self) {
@@ -615,6 +631,7 @@ impl IoRegisters {
             // This register needs to be reset when ticked.
             0xFF41 => {
                 self.lcd_status = 0b1000_0000 | (0b111 & self.lcd_status) | (0b0111_1000 & value);
+                // This also updates the STAT interrupt line
                 self.check_y_cmp();
             }
             0xFF42 => self.bg_position.0 = value,

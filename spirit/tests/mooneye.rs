@@ -172,7 +172,6 @@ fn ppu_intr_2_oam_ok_timing() {
 }
 
 #[test]
-#[should_panic]
 fn ppu_stat_irq_blocking() {
     mooneye_test!("ppu/stat_irq_blocking.gb")
 }
