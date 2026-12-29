@@ -612,10 +612,9 @@ impl IoRegisters {
                     _ => {}
                 }
             }
-            // TODO: Only part of this register can be written to. Only bits 3-6 can be written to.
             // This register needs to be reset when ticked.
             0xFF41 => {
-                self.lcd_status = 0b1000_0000 | (0b0111_1000 & value);
+                self.lcd_status = 0b1000_0000 | (0b111 & self.lcd_status) | (0b0111_1000 & value);
                 self.check_y_cmp();
             }
             0xFF42 => self.bg_position.0 = value,
