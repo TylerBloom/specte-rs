@@ -161,12 +161,15 @@ impl PpuInner {
                 mem.reset_ppu_status();
                 // obj.oam_scan(0, mem);
                 bg.reset();
-                mem.inc_lcd_y();
                 return true;
             }
             PpuInner::VBlank { dots, .. } => {
                 *dots += 1;
-                if *dots % 456 == 0 {
+                // The final line of the screen (153) starts at dot 4104. According to the PanDocs,
+                // LY starts reporting as 0 "a few dots into" the final line.
+                //
+                // https://gbdev.io/pandocs/STAT.html#line-153
+                if *dots % 456 == 0 || *dots == 4108 {
                     mem.inc_lcd_y();
                 }
             }
