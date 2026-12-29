@@ -161,7 +161,7 @@ impl PpuInner {
                 mem.reset_ppu_status();
                 // obj.oam_scan(0, mem);
                 bg.reset();
-                mem.io_mut().lcd_y = 0;
+                mem.inc_lcd_y();
                 return true;
             }
             PpuInner::VBlank { dots, .. } => {
