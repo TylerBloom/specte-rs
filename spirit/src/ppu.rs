@@ -7,18 +7,17 @@ use serde::Serialize;
 
 use crate::cpu::check_bit;
 use crate::cpu::check_bit_const;
-use crate::mem::BgTileDataIndex;
-use crate::mem::BgTileMapAttrIndex;
-use crate::mem::BgTileMapIndex;
 use crate::mem::MemoryMap;
-use crate::mem::OamObjectIndex;
-use crate::mem::ObjTileDataIndex;
-use crate::mem::WindowTileDataIndex;
-use crate::mem::WindowTileMapAttrIndex;
-use crate::mem::WindowTileMapIndex;
 use crate::mem::io::BgPaletteIndex;
 use crate::mem::io::ObjPaletteIndex;
 use crate::mem::vram::PpuMode;
+use crate::mem::vram::BgTileAttribIndex;
+use crate::mem::vram::BgTileMapIndex;
+use crate::mem::vram::OamObjectIndex;
+use crate::mem::vram::ObjTileDataIndex;
+use crate::mem::vram::TileDataIndex;
+use crate::mem::vram::WindowTileAttribIndex;
+use crate::mem::vram::WindowTileMapIndex;
 
 // TODO:
 // 1) There is a gap (12 ticks) between the start of mode 3 and when the first pixel can be output.
@@ -108,6 +107,7 @@ impl Default for PpuInner {
 }
 
 impl PpuInner {
+    // Returns true if this tick was the last in the VBlank period
     fn tick(
         &mut self,
         screen: &mut [Vec<Pixel>],
@@ -244,6 +244,10 @@ impl ObjectFiFo {
     }
 }
 
+/// The BG FIFO tracks the position of pixels/tiles relative to the screen. That is, the position
+/// (0, 0) is not the position of the first background tile in the tile map. Instead, it tracks
+/// that the first tile/pixel of the background is about to be rendered. Offsets to find the
+/// position in the tile map are applied later.
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 struct BackgroundFiFo {
     x: u8,
@@ -261,7 +265,7 @@ struct BackgroundFiFo {
 
 #[derive(Debug, Default, Hash, Serialize, Deserialize, Clone, Copy)]
 struct Window {
-    /// Tracks if the window was used in the last scanline (the window could be triggered by
+    /// Tracks if the window was used in the last scanline (the window could be triggered but
     /// disabled).
     was_used: bool,
     /// Tracks if the top left corner of the window has been hit this frame.
@@ -519,19 +523,13 @@ impl PixelFetcher {
             &mut PixelFetcher::GetTile { x, .. } => {
                 let (index, attr) = if let Some(window) = window {
                     (
-                        mem[WindowTileMapIndex {
-                            x,
-                            y: window.line_count,
-                        }],
-                        mem[WindowTileMapAttrIndex {
-                            x,
-                            y: window.line_count,
-                        }],
+                        mem[WindowTileMapIndex::from_window_position(x, window.line_count)],
+                        mem[WindowTileAttribIndex::from_window_position(x, window.line_count)],
                     )
                 } else {
                     (
-                        mem[BgTileMapIndex { x, y }],
-                        mem[BgTileMapAttrIndex { x, y }],
+                        mem[BgTileMapIndex::from_screen_position(x, y)],
+                        mem[BgTileAttribIndex::from_screen_position(x, y)],
                     )
                 };
                 *self = Self::DataLow {
@@ -553,11 +551,7 @@ impl PixelFetcher {
                     y = 7 - y;
                 }
                 let y = y as usize * 2;
-                let lo = if window.is_some() {
-                    mem[WindowTileDataIndex { index, attr }][y]
-                } else {
-                    mem[BgTileDataIndex { index, attr }][y]
-                };
+                let lo = mem[TileDataIndex::new(index, attr)][y];
                 *self = Self::DataHigh {
                     ticked: false,
                     attr,
@@ -580,11 +574,7 @@ impl PixelFetcher {
                     y = 7 - y;
                 }
                 let y = y as usize * 2;
-                let hi = if window.is_some() {
-                    mem[WindowTileDataIndex { index, attr }][y + 1]
-                } else {
-                    mem[BgTileDataIndex { index, attr }][y + 1]
-                };
+                let hi = mem[TileDataIndex::new(index, attr)][y + 1];
                 *self = Self::Sleep {
                     ticked: false,
                     attr,
@@ -655,7 +645,7 @@ impl OamObject {
         // already.
         // NOTE: This is not entirely true as
         debug_assert!(y >= self.y, "{y} !>= {}", self.y);
-        let obj = &mem[ObjTileDataIndex(self.tile_index, check_bit_const::<3>(self.attrs))];
+        let obj = &mem[ObjTileDataIndex::from_index_and_attrib(self.tile_index, self.attrs)];
         debug_assert!([16, 32].contains(&obj.len()), "obj.len () = {}", obj.len());
         debug_assert!(
             (y as usize) < ((self.y as usize) + obj.len()),

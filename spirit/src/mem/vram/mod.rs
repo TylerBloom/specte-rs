@@ -7,18 +7,13 @@ use serde_with::serde_as;
 use tracing::info;
 use tracing::trace;
 
-use super::BgTileDataIndex;
-use super::BgTileDataInnerIndex;
-use super::BgTileMapAttrIndex;
-use super::BgTileMapAttrInnerIndex;
-use super::BgTileMapIndex;
-use super::BgTileMapInnerIndex;
-use super::OamObjectIndex;
-use super::ObjTileDataIndex;
 use super::io::BgPaletteIndex;
 use super::io::ObjPaletteIndex;
 
 pub mod dma;
+mod tile_index;
+
+pub use tile_index::*;
 
 /// This wrapper type is used to communicate that the VRAM should be indexed into when indexing into VRam.
 /// Since there is state that determines what gets indexed into, this type is used rather than
@@ -141,88 +136,5 @@ impl IndexMut<CpuOamIndex> for VRam {
     fn index_mut(&mut self, CpuOamIndex(index): CpuOamIndex) -> &mut Self::Output {
         trace!("Mutably indexing into OAM @ 0x{index:0>4X}");
         &mut self.oam[index as usize - 0xFE00]
-    }
-}
-
-/* --------- Indexing types use by the PPU --------- */
-
-impl Index<OamObjectIndex> for VRam {
-    type Output = [u8; 4];
-
-    fn index(&self, OamObjectIndex(index): OamObjectIndex) -> &Self::Output {
-        // There are only 40 objects in the OAM and this type indexes those object, not their
-        // memory address.
-        debug_assert!(index < 40);
-        let index = 4 * index as usize;
-        (&self.oam[index..(index + 4)]).try_into().unwrap()
-    }
-}
-
-impl Index<(ObjTileDataIndex, bool)> for VRam {
-    /// We return a slice here because the object could be either 8x8 or 8x16, and this is
-    /// determined by the state of a LCDC bit. It is the job of the PPU to check the length of the
-    /// slice and handle it accordingly.
-    type Output = [u8];
-
-    fn index(
-        &self,
-        (ObjTileDataIndex(index, bank), size): (ObjTileDataIndex, bool),
-    ) -> &Self::Output {
-        let bank = if bank { &self.vram[1] } else { &self.vram[0] };
-        let start = 16 * (if size { index & !0b1 } else { index } as usize);
-        let end = start + 16 + if size { 16 } else { 0 };
-        &bank[start..end]
-    }
-}
-
-impl Index<BgTileMapInnerIndex> for VRam {
-    type Output = u8;
-
-    fn index(
-        &self,
-        BgTileMapInnerIndex { second_map, x, y }: BgTileMapInnerIndex,
-    ) -> &Self::Output {
-        let x = x as usize / 8;
-        let y = y as usize / 8;
-        let index = 0x1800 + (second_map as usize * 0x400) + (y * 32) + x;
-        &self.vram[0][index]
-    }
-}
-
-impl Index<BgTileMapAttrInnerIndex> for VRam {
-    type Output = u8;
-
-    fn index(
-        &self,
-        BgTileMapAttrInnerIndex { x, y, second_map }: BgTileMapAttrInnerIndex,
-    ) -> &Self::Output {
-        let x = x as usize / 8;
-        let y = y as usize / 8;
-        let index = 0x1800 + (second_map as usize * 0x400) + (y * 32) + x;
-        &self.vram[1][index]
-    }
-}
-
-impl Index<BgTileDataInnerIndex> for VRam {
-    type Output = [u8; 16];
-
-    fn index(
-        &self,
-        BgTileDataInnerIndex {
-            unsigned_indexing,
-            index,
-            bank,
-        }: BgTileDataInnerIndex,
-    ) -> &Self::Output {
-        let index = if unsigned_indexing {
-            16 * index as usize
-        } else if index > 127 {
-            let offset = (index as i8) as isize;
-            0x1000usize.wrapping_add_signed(16 * offset)
-        } else {
-            0x1000 + (16 * index as usize)
-        };
-        let bank = &self.vram[bank as usize];
-        (&bank[index..index + 16]).try_into().unwrap()
     }
 }
