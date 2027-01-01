@@ -7,18 +7,17 @@ use serde::Serialize;
 
 use crate::cpu::check_bit;
 use crate::cpu::check_bit_const;
-use crate::mem::BgTileDataIndex;
-use crate::mem::BgTileMapAttrIndex;
-use crate::mem::BgTileMapIndex;
 use crate::mem::MemoryMap;
-use crate::mem::OamObjectIndex;
-use crate::mem::ObjTileDataIndex;
-use crate::mem::WindowTileDataIndex;
-use crate::mem::WindowTileMapAttrIndex;
-use crate::mem::WindowTileMapIndex;
 use crate::mem::io::BgPaletteIndex;
 use crate::mem::io::ObjPaletteIndex;
 use crate::mem::vram::PpuMode;
+use crate::mem::vram::BgTileAttribIndex;
+use crate::mem::vram::BgTileMapIndex;
+use crate::mem::vram::OamObjectIndex;
+use crate::mem::vram::ObjTileDataIndex;
+use crate::mem::vram::TileDataIndex;
+use crate::mem::vram::WindowTileAttribIndex;
+use crate::mem::vram::WindowTileMapIndex;
 
 // TODO:
 // 1) There is a gap (12 ticks) between the start of mode 3 and when the first pixel can be output.
@@ -63,17 +62,22 @@ impl Ppu {
     }
 
     pub(crate) fn tick(&mut self, mem: &mut MemoryMap) -> bool {
-        if check_bit_const::<7>(mem.io().lcd_control) {
-            self.ticked = true;
-            self.inner
-                .tick(&mut self.screen, &mut self.obj_fifo, &mut self.bg_fifo, mem)
-        } else {
-            if self.ticked {
-                mem.io_mut().lcd_y = 0;
-                *self = Self::new();
+        let mut digest = false;
+        for _ in 0..(mem.speed_mode as u8) {
+            if check_bit_const::<7>(mem.io().lcd_control) {
+                self.ticked = true;
+                digest |=
+                    self.inner
+                        .tick(&mut self.screen, &mut self.obj_fifo, &mut self.bg_fifo, mem);
+            } else {
+                if self.ticked {
+                    mem.io_mut().lcd_y = 0;
+                    *self = Self::new();
+                }
+                digest = true;
             }
-            true
         }
+        digest
     }
 
     pub fn state(&self) -> PpuMode {
@@ -103,6 +107,7 @@ impl Default for PpuInner {
 }
 
 impl PpuInner {
+    // Returns true if this tick was the last in the VBlank period
     fn tick(
         &mut self,
         screen: &mut [Vec<Pixel>],
@@ -114,6 +119,7 @@ impl PpuInner {
             PpuInner::OamScan { dots } if *dots == 79 => {
                 *self = Self::Drawing { dots: 0 };
                 obj.oam_scan(bg.y, mem);
+                bg.find_bg_position(mem);
                 mem.inc_ppu_status(self.state());
             }
             PpuInner::OamScan { dots } => *dots += 1,
@@ -142,7 +148,6 @@ impl PpuInner {
                 mem.inc_lcd_y();
                 assert_eq!(bg.y, mem.io().lcd_y);
                 if bg.y == 144 {
-                    mem.request_vblank_int();
                     *self = Self::VBlank { dots: 0 };
                     mem.inc_ppu_status(self.state());
                 } else {
@@ -156,12 +161,15 @@ impl PpuInner {
                 mem.reset_ppu_status();
                 // obj.oam_scan(0, mem);
                 bg.reset();
-                mem.io_mut().lcd_y = 0;
                 return true;
             }
             PpuInner::VBlank { dots, .. } => {
                 *dots += 1;
-                if *dots % 456 == 0 {
+                // The final line of the screen (153) starts at dot 4104. According to the PanDocs,
+                // LY starts reporting as 0 "a few dots into" the final line.
+                //
+                // https://gbdev.io/pandocs/STAT.html#line-153
+                if *dots % 456 == 0 || *dots == 4108 {
                     mem.inc_lcd_y();
                 }
             }
@@ -197,25 +205,20 @@ impl ObjectFiFo {
         } else {
             8
         };
-        let digest = (0..40)
-            // std::iter::once(0)
-            // .skip(1)
-            // .step_by(2)
+        let mut digest = (0..40)
             .map(|i| &mem[OamObjectIndex(i)])
             .filter(|[y_pos, ..]| *y_pos <= y && *y_pos + range > y)
             .copied()
             .map(OamObject::new)
             .take(10)
-            // TODO: This is a better way to do this. We should collect into a heapless::Vec
-            // and just call `.rev()` on the iter. Unforetunely, the heapless vec iter doesn't
-            // impl this :"(
-            .collect::<Vec<_>>();
+            .collect::<InlineVec<_, 10>>();
 
-        digest
-            .into_iter()
-            // We reverse here because the top objects have priority over the lower ones should
-            // they overlap.
-            .rev()
+        // Prioritize objects with the lower X value for non-GBC games.
+        if mem.io().dmg_mode() {
+            digest.sort_by_key(|a| a.x);
+        }
+
+        digest.into_iter().rev()
     }
 
     /// Constructs all of the pixels needed for mixing on this scanline
@@ -241,6 +244,10 @@ impl ObjectFiFo {
     }
 }
 
+/// The BG FIFO tracks the position of pixels/tiles relative to the screen. That is, the position
+/// (0, 0) is not the position of the first background tile in the tile map. Instead, it tracks
+/// that the first tile/pixel of the background is about to be rendered. Offsets to find the
+/// position in the tile map are applied later.
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 struct BackgroundFiFo {
     x: u8,
@@ -250,11 +257,15 @@ struct BackgroundFiFo {
     /// the x position of the pixel is large enough and the window is enabled.
     background: InlineVec<BgPixel, 8>,
     window: Window,
+    /// The background X position might not be aligned to the edge of a tile. In such cases, we
+    /// need to skip some number of pixels before returning the rest.
+    pixels_to_skip: usize,
+    skipped_pixels: usize,
 }
 
 #[derive(Debug, Default, Hash, Serialize, Deserialize, Clone, Copy)]
 struct Window {
-    /// Tracks if the window was used in the last scanline (the window could be triggered by
+    /// Tracks if the window was used in the last scanline (the window could be triggered but
     /// disabled).
     was_used: bool,
     /// Tracks if the top left corner of the window has been hit this frame.
@@ -269,9 +280,17 @@ impl BackgroundFiFo {
             fetcher: PixelFetcher::new(),
             background: InlineVec::new(),
             window: Window::default(),
+            pixels_to_skip: 0,
+            skipped_pixels: 0,
             x: 0,
             y: 0,
         }
+    }
+
+    fn find_bg_position(&mut self, mem: &MemoryMap) {
+        self.background.clear();
+        self.skipped_pixels = 0;
+        self.pixels_to_skip = mem.io().bg_position.1 as usize % 8;
     }
 
     fn next_scanline(&mut self) {
@@ -291,18 +310,30 @@ impl BackgroundFiFo {
     }
 
     fn tick(&mut self, mem: &MemoryMap) {
-        let bg = self.background.is_empty().then_some(&mut self.background);
         self.window.triggered =
             self.y >= mem.io().window_position[0] && check_bit_const::<5>(mem.io().lcd_control);
-        let do_window =
-            self.window.triggered && self.x >= (mem.io().window_position[1] & !0x7).wrapping_sub(7);
-        self.window.was_used |= do_window;
+        let wx = mem.io().window_position[1];
+        if !self.window.was_used && self.window.triggered && self.x >= wx.saturating_sub(7) {
+            self.window.was_used = true;
+            self.background.clear();
+            self.fetcher.reset();
+            self.skipped_pixels = 0;
+            self.pixels_to_skip = 7usize.saturating_sub(wx as usize);
+        }
+        let bg = self.background.is_empty().then_some(&mut self.background);
         self.fetcher
-            .tick(self.y, mem, bg, do_window.then_some(self.window));
+            .tick(self.y, mem, bg, self.window.was_used.then_some(self.window));
     }
 
     fn pop_pixel(&mut self) -> Option<BgPixel> {
-        self.background.pop()
+        if self.skipped_pixels < self.pixels_to_skip {
+            if self.background.pop().is_some() {
+                self.skipped_pixels += 1;
+            }
+            None
+        } else {
+            self.background.pop()
+        }
     }
 }
 
@@ -319,30 +350,49 @@ pub struct BgPixel {
 pub struct ObjectPixel {
     /// Which color for the selected palette should be used. Ranges from 0 to 3.
     color: u8,
-    /// Color palette to use. Ranges from 0 to 7.
+    /// CGB color palette to use. Ranges from 0 to 7.
     palette: u8,
+    /// DMG monochrome palette to use (OAM attribute bit 4): 0 selects OBP0, 1 selects OBP1. Only
+    /// consulted in DMG compatibility mode.
+    dmg_palette: u8,
     priority: bool,
+}
+
+/// Maps a 2-bit DMG shade (0 = white ... 3 = black) to a grayscale `Pixel`. The values are in the
+/// RGB555 space used by `Pixel` (0-31 per channel).
+fn dmg_shade(shade: u8) -> Pixel {
+    const SHADES: [u8; 4] = [0x1F, 0x15, 0x0A, 0x00];
+    let v = SHADES[shade as usize];
+    Pixel { r: v, g: v, b: v }
 }
 
 impl BgPixel {
     fn mix(self, obj: ObjectPixel, mem: &MemoryMap) -> Pixel {
-        if obj.color == 0 {
-            return mem[BgPaletteIndex(self.palette)]
-                .get_color(self.color)
-                .into();
-        }
-        if !check_bit_const::<0>(mem.io().lcd_control) {
-            mem[ObjPaletteIndex(obj.palette)].get_color(obj.color)
-        } else if self.priority || obj.priority {
-            if self.color > 0 && self.color < 4 {
-                mem[BgPaletteIndex(self.palette)].get_color(self.color)
-            } else {
-                mem[ObjPaletteIndex(obj.palette)].get_color(obj.color)
-            }
+        // Decide whether the background or the object pixel is shown. This choice is independent
+        // of how the winning pixel is later colored (DMG monochrome vs CGB palette memory).
+        let bg_wins = obj.is_transparent()
+            || (check_bit_const::<0>(mem.io().lcd_control)
+                && (self.priority || obj.priority)
+                && (self.color > 0 && self.color < 4));
+        if bg_wins {
+            self.color_pixel(mem)
         } else {
-            mem[ObjPaletteIndex(obj.palette)].get_color(obj.color)
+            obj.color_pixel(mem)
         }
-        .into()
+    }
+
+    /// Resolves this background pixel to a concrete color. In DMG compatibility mode the color index
+    /// is mapped through the monochrome BG palette (BGP) to a gray shade; otherwise it indexes CGB
+    /// palette memory.
+    fn color_pixel(self, mem: &MemoryMap) -> Pixel {
+        if mem.io().dmg_mode() {
+            let shade = (mem.io().monochrome_bg_palette >> (2 * self.color)) & 0x3;
+            dmg_shade(shade)
+        } else {
+            mem[BgPaletteIndex(self.palette)]
+                .get_color(self.color)
+                .into()
+        }
     }
 }
 
@@ -353,14 +403,33 @@ impl ObjectPixel {
         Self {
             color: 0,
             palette: 0,
+            dmg_palette: 0,
             priority: true,
         }
     }
 
+    #[inline(always)]
+    const fn is_transparent(&self) -> bool {
+        self.color == 0
+    }
+
     pub fn as_pixel(self, mem: &MemoryMap) -> Pixel {
-        mem[ObjPaletteIndex(self.palette)]
-            .get_color(self.color)
-            .into()
+        self.color_pixel(mem)
+    }
+
+    /// Resolves this object pixel to a concrete color. In DMG compatibility mode the color index is
+    /// mapped through the monochrome OBJ palette selected by OAM attribute bit 4 (OBP0/OBP1) to a
+    /// gray shade; otherwise it indexes CGB palette memory.
+    fn color_pixel(self, mem: &MemoryMap) -> Pixel {
+        if mem.io().dmg_mode() {
+            let reg = mem.io().monochrome_obj_palettes[self.dmg_palette as usize];
+            let shade = (reg >> (2 * self.color)) & 0x3;
+            dmg_shade(shade)
+        } else {
+            mem[ObjPaletteIndex(self.palette)]
+                .get_color(self.color)
+                .into()
+        }
     }
 }
 
@@ -455,23 +524,17 @@ impl PixelFetcher {
         window: Option<Window>,
     ) {
         match self {
-            PixelFetcher::GetTile { ticked, .. } if !*ticked => *ticked = true,
-            &mut PixelFetcher::GetTile { x, .. } => {
+            Self::GetTile { ticked, .. } if !*ticked => *ticked = true,
+            &mut Self::GetTile { x, .. } => {
                 let (index, attr) = if let Some(window) = window {
                     (
-                        mem[WindowTileMapIndex {
-                            x,
-                            y: window.line_count,
-                        }],
-                        mem[WindowTileMapAttrIndex {
-                            x,
-                            y: window.line_count,
-                        }],
+                        mem[WindowTileMapIndex::from_window_position(x, window.line_count)],
+                        mem[WindowTileAttribIndex::from_window_position(x, window.line_count)],
                     )
                 } else {
                     (
-                        mem[BgTileMapIndex { x, y }],
-                        mem[BgTileMapAttrIndex { x, y }],
+                        mem[BgTileMapIndex::from_screen_position(x, y)],
+                        mem[BgTileAttribIndex::from_screen_position(x, y)],
                     )
                 };
                 *self = Self::DataLow {
@@ -486,18 +549,14 @@ impl PixelFetcher {
                 let mut y = if let Some(window) = window {
                     window.line_count
                 } else {
-                    y
+                    y.wrapping_add(mem.io().bg_position.0)
                 };
                 y %= 8;
                 if check_bit_const::<6>(attr) {
                     y = 7 - y;
                 }
                 let y = y as usize * 2;
-                let lo = if window.is_some() {
-                    mem[WindowTileDataIndex { index, attr }][y]
-                } else {
-                    mem[BgTileDataIndex { index, attr }][y]
-                };
+                let lo = mem[TileDataIndex::new(index, attr)][y];
                 *self = Self::DataHigh {
                     ticked: false,
                     attr,
@@ -508,27 +567,19 @@ impl PixelFetcher {
             }
             PixelFetcher::DataHigh { ticked, .. } if !*ticked => *ticked = true,
             &mut PixelFetcher::DataHigh {
-                ticked: _,
-                index,
-                x,
-                lo,
-                attr,
+                index, x, lo, attr, ..
             } => {
                 let mut y = if let Some(window) = window {
                     window.line_count
                 } else {
-                    y
+                    y.wrapping_add(mem.io().bg_position.0)
                 };
                 y %= 8;
                 if check_bit_const::<6>(attr) {
                     y = 7 - y;
                 }
                 let y = y as usize * 2;
-                let hi = if window.is_some() {
-                    mem[WindowTileDataIndex { index, attr }][y + 1]
-                } else {
-                    mem[BgTileDataIndex { index, attr }][y + 1]
-                };
+                let hi = mem[TileDataIndex::new(index, attr)][y + 1];
                 *self = Self::Sleep {
                     ticked: false,
                     attr,
@@ -589,7 +640,7 @@ impl OamObject {
         self.generate_pixels(y, mem)
             .into_iter()
             .enumerate()
-            .filter(|(_, pixel)| pixel != &ObjectPixel::transparent())
+            .filter(|(_, pixel)| !pixel.is_transparent())
             .for_each(|(i, pixel)| buffer[x + i] = pixel);
     }
 
@@ -599,7 +650,7 @@ impl OamObject {
         // already.
         // NOTE: This is not entirely true as
         debug_assert!(y >= self.y, "{y} !>= {}", self.y);
-        let obj = &mem[ObjTileDataIndex(self.tile_index, check_bit_const::<3>(self.attrs))];
+        let obj = &mem[ObjTileDataIndex::from_index_and_attrib(self.tile_index, self.attrs)];
         debug_assert!([16, 32].contains(&obj.len()), "obj.len () = {}", obj.len());
         debug_assert!(
             (y as usize) < ((self.y as usize) + obj.len()),
@@ -617,10 +668,14 @@ impl OamObject {
         let index = index as usize;
         let lo = obj[2 * index];
         let hi = obj[2 * index + 1];
+        let dmg_palette = (self.attrs >> 4) & 0x1;
         let mut digest = zip_bits(hi, lo)
             .map(|color| ObjectPixel {
                 color,
                 palette: self.attrs & 0x7,
+                // Keep transparent (color 0) pixels at 0 so they still compare equal to
+                // `ObjectPixel::transparent()` and are filtered out in `populate_buffer`.
+                dmg_palette: if color == 0 { 0 } else { dmg_palette },
                 priority: check_bit_const::<7>(self.attrs),
             })
             .collect::<InlineVec<_, 8>>();
@@ -642,6 +697,7 @@ pub fn zip_bits(hi: u8, lo: u8) -> impl Iterator<Item = u8> {
 mod tests {
     use crate::mem::MemoryLike;
     use crate::mem::MemoryMap;
+    use crate::mem::SpeedMode;
     use crate::mem::vram::PpuMode;
     use crate::ppu::ObjectPixel;
     use crate::ppu::Pixel;
@@ -691,8 +747,15 @@ mod tests {
         assert!(!buffer.is_empty(), "{fetcher:?}");
     }
 
+    /// Per the PanDocs, a scanline is 456 dots long: mode 2 always takes 80 dots, and modes 3
+    /// and 0 together always take the remaining 376.
+    ///
+    /// Note that `Ppu::tick` advances the PPU by one *M-cycle*, not one dot. At normal speed
+    /// there are 4 dots per M-cycle, so a scanline takes 456 / 4 = 114 ticks.
     #[test]
     fn test_scan_line_timing() {
+        const DOTS_PER_SCANLINE: usize = 456;
+
         let mut mem = MemoryMap::construct();
         // Turns on PPU
         mem.write_byte(0xFF40, 0x80);
@@ -707,11 +770,18 @@ mod tests {
             state = next_state;
             digest
         } {}
-        assert_eq!(counter, 456);
+        assert_eq!(counter * (SpeedMode::Standard as usize), DOTS_PER_SCANLINE);
     }
 
+    /// Per the PanDocs, a frame is 154 scanlines: 144 drawn scanlines followed by 10 scanlines
+    /// (4560 dots) of VBlank. At 456 dots per scanline that is 154 * 456 = 70224 dots.
+    ///
+    /// As in `test_scan_line_timing`, `Ppu::tick` advances one M-cycle (4 dots at normal
+    /// speed), so a frame takes 70224 / 4 = 17556 ticks.
     #[test]
     fn test_frame_render_timing() {
+        const DOTS_PER_FRAME: usize = 154 * 456;
+
         let mut mem = MemoryMap::construct();
         // Turns on PPU
         mem.write_byte(0xFF40, 0x80);
@@ -726,7 +796,8 @@ mod tests {
             state = next_state;
             digest
         } {}
-        assert_eq!(counter, 70224);
+        assert_eq!(DOTS_PER_FRAME, 70224);
+        assert_eq!(counter * (SpeedMode::Standard as usize), DOTS_PER_FRAME);
     }
 
     #[test]
