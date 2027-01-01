@@ -310,14 +310,19 @@ impl BackgroundFiFo {
     }
 
     fn tick(&mut self, mem: &MemoryMap) {
-        let bg = self.background.is_empty().then_some(&mut self.background);
         self.window.triggered =
             self.y >= mem.io().window_position[0] && check_bit_const::<5>(mem.io().lcd_control);
-        let do_window =
-            self.window.triggered && self.x >= (mem.io().window_position[1] & !0x7).wrapping_sub(7);
-        self.window.was_used |= do_window;
+        let wx = mem.io().window_position[1];
+        if !self.window.was_used && self.window.triggered && self.x >= wx.saturating_sub(7) {
+            self.window.was_used = true;
+            self.background.clear();
+            self.fetcher.reset();
+            self.skipped_pixels = 0;
+            self.pixels_to_skip = 7usize.saturating_sub(wx as usize);
+        }
+        let bg = self.background.is_empty().then_some(&mut self.background);
         self.fetcher
-            .tick(self.y, mem, bg, do_window.then_some(self.window));
+            .tick(self.y, mem, bg, self.window.was_used.then_some(self.window));
     }
 
     fn pop_pixel(&mut self) -> Option<BgPixel> {
@@ -519,8 +524,8 @@ impl PixelFetcher {
         window: Option<Window>,
     ) {
         match self {
-            PixelFetcher::GetTile { ticked, .. } if !*ticked => *ticked = true,
-            &mut PixelFetcher::GetTile { x, .. } => {
+            Self::GetTile { ticked, .. } if !*ticked => *ticked = true,
+            &mut Self::GetTile { x, .. } => {
                 let (index, attr) = if let Some(window) = window {
                     (
                         mem[WindowTileMapIndex::from_window_position(x, window.line_count)],
