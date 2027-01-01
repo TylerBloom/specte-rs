@@ -53,6 +53,19 @@ pub enum PpuMode {
     VBlank = 1,
 }
 
+impl PpuMode {
+    /// Decodes the PPU's mode from the STAT (LCD status) register
+    pub fn from_stat(stat: u8) -> Self {
+        match 0b11 & stat {
+            0 => Self::HBlank,
+            1 => Self::VBlank,
+            2 => Self::OamScan,
+            3 => Self::Drawing,
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[serde_as]
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VRam {
@@ -63,9 +76,6 @@ pub struct VRam {
     /// The Object Attribute Map. Accessible through the address range 0xFE00 through 0xFE9F
     #[serde_as(as = "serde_with::Bytes")]
     pub oam: [u8; 0xA0],
-    /// The status that the PPU is currently in. This mode is set when the PPU is ticked and
-    /// determines how the VRAM and OAM are indexed into.
-    pub status: PpuMode,
     /// Because we need to return a reference to some byte when indexing but the state of the PPU
     /// might restrict reads/write, this byte is used in those cases.
     dead_byte: u8,
@@ -76,7 +86,6 @@ impl Default for VRam {
         Self {
             vram: [[0; 0x2000]; 2],
             oam: [0; 0xA0],
-            status: Default::default(),
             dead_byte: Default::default(),
         }
     }
@@ -87,17 +96,8 @@ impl VRam {
         Self {
             vram: [[0; 0x2000]; 2],
             oam: [0; 0xA0],
-            status: PpuMode::default(),
             dead_byte: 0xFF,
         }
-    }
-
-    pub(crate) fn inc_status(&mut self, other: PpuMode) {
-        self.status = std::cmp::max(self.status, other);
-    }
-
-    pub(crate) fn reset_status(&mut self) {
-        self.status = PpuMode::default();
     }
 }
 

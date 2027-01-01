@@ -7,6 +7,8 @@ use crate::mem::MemoryLike;
 use derive_more::From;
 use derive_more::IsVariant;
 use tracing::info;
+use serde::Serialize;
+use serde::Deserialize;
 
 mod arithmetic;
 mod bit;
@@ -87,7 +89,8 @@ pub enum Instruction {
     Rrca,
     /// This is not a real instruction, but its used to communicate that the VRAM DMA is
     /// transferring data. One of these operations represents 16 bytes being transferred.
-    Transfer,
+    #[display("{_0}")]
+    Transfer(TransferKind),
     /// This is not a real operation. Rather is executed while halted, waiting for an interrupt.
     Stall,
     /// This is not a real operation. Rather is executed when the system is stopped. If executed,
@@ -97,6 +100,13 @@ pub enum Instruction {
     Prefixed,
     /// Used for the handful of unused op codes
     Unused,
+}
+
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[display("{_variant}")]
+pub enum TransferKind {
+    HBlank,
+    Direct,
 }
 
 // TODO: Misc operations (messing with the IME) will also need to be implemented
@@ -464,7 +474,7 @@ impl Instruction {
                 idu: None,
                 alu: None,
             }),
-            Instruction::Transfer => {
+            Instruction::Transfer(kind) => {
                 if matches!(state.cpu.state, CpuState::Running) {
                     state.tick(MCycle::noop());
                     state.tick(MCycle::noop());
@@ -472,7 +482,7 @@ impl Instruction {
                     state.tick(MCycle::noop());
                     state.tick(MCycle::noop());
                     state.tick(MCycle::noop());
-                    state.mem.vram_transfer()
+                    state.mem.vram_transfer(kind)
                 }
             }
             Instruction::Unused => panic!("Attempted to execute an invalid operation code!!"),
@@ -497,7 +507,7 @@ impl Instruction {
             Instruction::Ccf => 4,
             Instruction::Di => 4,
             Instruction::Ei => 4,
-            Instruction::Transfer => 24,
+            Instruction::Transfer(_) => 24,
             Instruction::Unused => 0,
             Instruction::Prefixed => {
                 let pc = state.cpu.pc;
@@ -526,7 +536,7 @@ impl Instruction {
             Instruction::Ccf => 1,
             Instruction::Di => 1,
             Instruction::Ei => 1,
-            Instruction::Transfer => 0,
+            Instruction::Transfer(_) => 0,
             Instruction::Unused => 0,
             Instruction::Prefixed => 2,
             Instruction::Rla => 1,

@@ -133,7 +133,7 @@ impl Gameboy {
         match (
             self.mem
                 .vram_dma
-                .get_op(self.mem.io.lcd_y, self.mem.vram.status),
+                .get_op(self.mem.io.lcd_y, self.mem.io.get_ppu_mode()),
             self.mem.check_interrupt(),
         ) {
             (Some(op), _) => op,

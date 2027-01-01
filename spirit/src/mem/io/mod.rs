@@ -431,6 +431,10 @@ impl IoRegisters {
         }
     }
 
+    pub fn get_ppu_mode(&self) -> PpuMode {
+        PpuMode::from_stat(self.lcd_status)
+    }
+
     pub(crate) fn set_ppu_status(&mut self, state: PpuMode) {
         // Clear the bottom two bits
         self.lcd_status &= 0b1111_1100;

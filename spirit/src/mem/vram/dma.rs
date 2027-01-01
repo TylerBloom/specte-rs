@@ -3,6 +3,7 @@ use serde::Serialize;
 
 use crate::cpu::check_bit_const;
 use crate::instruction::Instruction;
+use crate::instruction::TransferKind;
 use crate::mem::vram::PpuMode;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +14,10 @@ pub(crate) struct VramDma {
     dest_lo: u8,
     trigger: u8,
     state: Option<TransferState>,
+    /// While an HBlank transfer is happening, only one 16-byte chunk is transferred per HBlank.
+    /// To prevent transferring more than once per line, the LY of the current line is noted once
+    /// the transfer is completed. Once the entire transfer is done, the field is set to `None`.
+    last_ly_transfer: Option<u8>,
 }
 
 impl Default for VramDma {
@@ -26,6 +31,7 @@ impl Default for VramDma {
             // and 0xFF is also the value that signals a completed transfer.
             trigger: 0xFF,
             state: None,
+            last_ly_transfer: None,
         }
     }
 }
@@ -36,12 +42,6 @@ struct TransferState {
     dest: u16,
     length: u8,
     kind: TransferKind,
-}
-
-#[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize, Deserialize)]
-enum TransferKind {
-    HBlank,
-    Direct,
 }
 
 impl VramDma {
@@ -91,6 +91,7 @@ impl VramDma {
                 tracing::info!("Cancelling HBlank VRAM DMA transfer");
                 self.trigger = 0x80 | state.length.wrapping_sub(1);
                 self.state = None;
+                self.last_ly_transfer = None;
             }
             _ => {
                 let dest_hi = 0x80 | (0x1F & self.dest_hi);
@@ -103,6 +104,7 @@ impl VramDma {
                     kind,
                 };
                 self.state = Some(state);
+                self.last_ly_transfer = None;
             }
         }
     }
@@ -114,6 +116,7 @@ impl VramDma {
         let state = self.state.as_mut()?;
         if state.length == 0 {
             self.state = None;
+            self.last_ly_transfer = None;
             self.trigger = 0xFF;
             return None;
         }
@@ -128,12 +131,18 @@ impl VramDma {
         Some((src, dest))
     }
 
+    pub fn mark_line_transferred(&mut self, ly: u8) {
+        self.last_ly_transfer = Some(ly)
+    }
+
     pub fn get_op(&self, ly: u8, mode: PpuMode) -> Option<Instruction> {
-        match self.state.as_ref()?.kind {
-            TransferKind::Direct => Some(Instruction::Transfer),
-            TransferKind::HBlank => {
-                (ly < 144 && matches!(mode, PpuMode::HBlank)).then_some(Instruction::Transfer)
-            }
+        let kind = self.state.as_ref()?.kind;
+        match kind {
+            TransferKind::Direct => Some(Instruction::Transfer(kind)),
+            TransferKind::HBlank => (ly < 144
+                && matches!(mode, PpuMode::HBlank)
+                && self.last_ly_transfer.is_none_or(|last_ly| last_ly != ly))
+            .then_some(Instruction::Transfer(kind)),
         }
     }
 }
@@ -145,6 +154,7 @@ mod tests {
     use super::VramDma;
     use crate::cpu::check_bit_const;
     use crate::instruction::Instruction;
+    use crate::instruction::TransferKind;
     use crate::mem::vram::PpuMode;
 
     /// The source and destination registers (FF51-FF54) are all write-only. Reads should return
@@ -206,7 +216,7 @@ mod tests {
         );
         let op = dma.get_op(0, PpuMode::HBlank);
         assert!(
-            matches!(op, Some(Instruction::Transfer)),
+            matches!(op, Some(Instruction::Transfer(TransferKind::Direct))),
             "DMA should return a transfer instruction but returned {op:?}"
         );
 
@@ -306,7 +316,7 @@ mod tests {
                     );
                 } else if matches!(mode, PpuMode::HBlank) {
                     assert!(
-                        matches!(op, Some(Instruction::Transfer)),
+                        matches!(op, Some(Instruction::Transfer(TransferKind::HBlank))),
                         "DMA should return a transfer instruction but returned {op:?}"
                     );
                 } else {

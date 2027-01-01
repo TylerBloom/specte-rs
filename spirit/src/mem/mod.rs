@@ -22,6 +22,7 @@ use crate::SsabInput;
 use crate::cpu::check_bit_const;
 use crate::instruction::Instruction;
 use crate::instruction::InterruptOp;
+use crate::instruction::TransferKind;
 use crate::lookup::parse_instruction;
 use crate::mem::oam::dma::OamDma;
 use crate::ppu::Ppu;
@@ -52,7 +53,7 @@ pub trait MemoryLike {
 
     fn check_interrupt(&self) -> Option<InterruptOp>;
 
-    fn vram_transfer(&mut self);
+    fn vram_transfer(&mut self, kind: TransferKind);
 
     fn switch_speeds(&mut self);
 
@@ -156,7 +157,7 @@ impl MemoryLike for MemoryMap {
     /// interrupt handler. Otherwise, the given PC is used to decode the next instruction.
     fn read_op(&self, addr: u16, ime: bool) -> Instruction {
         match (
-            self.vram_dma.get_op(self.io.lcd_y, self.vram.status),
+            self.vram_dma.get_op(self.io.lcd_y, self.io.get_ppu_mode()),
             self.check_interrupt(),
         ) {
             (Some(op), _) => op,
@@ -169,13 +170,16 @@ impl MemoryLike for MemoryMap {
         self.io.clear_interrupt_req(op)
     }
 
-    fn vram_transfer(&mut self) {
+    fn vram_transfer(&mut self, kind: TransferKind) {
         let Some((src, dest)) = self.vram_dma.next_addrs() else {
             return;
         };
         for i in 0..16 {
             let byte = self.read_byte(src + i);
             self.write_byte(dest + i, byte);
+        }
+        if matches!(kind, TransferKind::HBlank) {
+            self.vram_dma.mark_line_transferred(self.io.lcd_y);
         }
     }
 
@@ -294,12 +298,10 @@ impl MemoryMap {
 
     pub(crate) fn reset_ppu_status(&mut self) {
         self.io.set_ppu_status(PpuMode::default());
-        self.vram.reset_status()
     }
 
     pub(crate) fn inc_ppu_status(&mut self, state: PpuMode) {
         self.io.set_ppu_status(state);
-        self.vram.inc_status(state)
     }
 
     pub(crate) fn inc_lcd_y(&mut self) {
@@ -427,7 +429,7 @@ impl MemoryLike for Vec<u8> {
         parse_instruction(self.read_byte(addr))
     }
 
-    fn vram_transfer(&mut self) {}
+    fn vram_transfer(&mut self, _kind: TransferKind) {}
 
     fn tick(&mut self, _ppu: &mut Ppu) -> usize {
         0
